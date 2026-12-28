@@ -2,7 +2,7 @@ name: Bot XAUUSD
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: "*/15 11-16 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -18,7 +18,7 @@ jobs:
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Instalar dependencias
         run: |
@@ -39,5 +39,6 @@ jobs:
           if ! git diff --quiet -- signal.json; then
             git add signal.json
             git commit -m "Update signal.json"
+            git pull --rebase --autostash origin main
             git push
           fi
