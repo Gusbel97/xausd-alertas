@@ -54,7 +54,12 @@ def cargar_estado() -> dict:
         return {}
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, list) and data and isinstance(data[-1], dict):
+            return data[-1]
+        return {}
     except Exception:
         return {}
 
