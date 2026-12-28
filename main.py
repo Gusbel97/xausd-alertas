@@ -11,10 +11,14 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 STATE_FILE = "signal.json"
 SYMBOL = "XAU/USD"
-INTERVAL_ENTRY = "10min"  # Cambia a "5min" si prefieres 5 minutos
-INTERVAL_HTF = "1h"
+
+# Entrada en 10min (sin 5min) con análisis HTF en 1H, 4H y 1D
+INTERVAL_ENTRY = "10min"
 OUTPUTSIZE_ENTRY = 2500
-OUTPUTSIZE_HTF = 2500
+OUTPUTSIZE_1H = 2500
+OUTPUTSIZE_4H = 1200
+OUTPUTSIZE_1D = 800
+
 RR_RATIO = 2.0
 ATR_MULT = 1.5
 TZ_QUITO = timezone(timedelta(hours=-5))
@@ -99,7 +103,7 @@ def estructura_mercado(velas: list[dict]) -> str:
     return "RANGO"
 
 
-def zonas_1h(velas: list[dict], lookback: int = 1200) -> tuple[list[dict], list[dict]]:
+def zonas_od_msnr(velas: list[dict], tf_label: str, lookback: int = 800) -> tuple[list[dict], list[dict]]:
     n = len(velas)
     start = max(2, n - lookback)
     atr = calcular_atr(velas, 14)
@@ -116,24 +120,24 @@ def zonas_1h(velas: list[dict], lookback: int = 1200) -> tuple[list[dict], list[
 
         if c_curr > c_prev and c_curr > c_next:
             if not any(velas[j]["close"] > v["high"] for j in range(i + 1, n - 1)):
-                oferta.append({"low": min(v["open"], v["close"]), "high": v["high"], "kind": "MSNR-A"})
+                oferta.append({"tf": tf_label, "kind": "MSNR-A", "low": min(v["open"], v["close"]), "high": v["high"]})
 
         if c_curr < c_prev and c_curr < c_next:
             if not any(velas[j]["close"] < v["low"] for j in range(i + 1, n - 1)):
-                demanda.append({"low": v["low"], "high": max(v["open"], v["close"]), "kind": "MSNR-V"})
+                demanda.append({"tf": tf_label, "kind": "MSNR-V", "low": v["low"], "high": max(v["open"], v["close"])})
 
         if (velas[i + 1]["open"] - velas[i + 1]["close"]) >= cuerpo_impulso and v["close"] >= v["open"]:
             if not any(velas[j]["high"] > v["high"] for j in range(i + 2, n - 1)):
-                oferta.append({"low": min(v["open"], v["close"]), "high": v["high"], "kind": "OD-OF"})
+                oferta.append({"tf": tf_label, "kind": "OD-OF", "low": min(v["open"], v["close"]), "high": v["high"]})
 
         if (velas[i + 1]["close"] - velas[i + 1]["open"]) >= cuerpo_impulso and v["close"] <= v["open"]:
             if not any(velas[j]["low"] < v["low"] for j in range(i + 2, n - 1)):
-                demanda.append({"low": v["low"], "high": max(v["open"], v["close"]), "kind": "OD-DEM"})
+                demanda.append({"tf": tf_label, "kind": "OD-DEM", "low": v["low"], "high": max(v["open"], v["close"])})
 
     return oferta[-35:], demanda[-35:]
 
 
-def buscar_zona(precio_low: float, precio_high: float, zonas: list[dict], margen: float) -> dict | None:
+def buscar_zona(precio_low: float, precio_high: float, zonas: list[dict], margen: float, prioridad_tf: dict) -> dict | None:
     candidatas = [
         z for z in zonas
         if precio_high >= (z["low"] - margen) and precio_low <= (z["high"] + margen)
@@ -141,70 +145,158 @@ def buscar_zona(precio_low: float, precio_high: float, zonas: list[dict], margen
     if not candidatas:
         return None
     centro_vela = (precio_low + precio_high) / 2
-    candidatas.sort(key=lambda z: abs(((z["low"] + z["high"]) / 2) - centro_vela))
+    candidatas.sort(
+        key=lambda z: (
+            prioridad_tf.get(z["tf"], 9),
+            abs(((z["low"] + z["high"]) / 2) - centro_vela),
+        )
+    )
     return candidatas[0]
 
 
-def evaluar_senal(velas_1h: list[dict], velas_entry: list[dict]) -> dict | None:
+def evaluar_alertas(
+    velas_1d: list[dict],
+    velas_4h: list[dict],
+    velas_1h: list[dict],
+    velas_entry: list[dict],
+) -> list[dict]:
     if len(velas_entry) < 60 or len(velas_1h) < 30:
-        return None
-
-    est_1h = estructura_mercado(velas_1h[:-1])
-    of_1h, dem_1h = zonas_1h(velas_1h[:-1], lookback=1200)
+        return []
 
     v = velas_entry[-2]
     atr_entry = calcular_atr(velas_entry[:-1], 14)
     atr_1h = calcular_atr(velas_1h[:-1], 14)
     if atr_entry <= 0:
-        return None
+        return []
 
     cuerpo = abs(v["close"] - v["open"])
     mecha_inf = min(v["open"], v["close"]) - v["low"]
     mecha_sup = v["high"] - max(v["open"], v["close"])
     entrada = v["close"]
-    margen = max(atr_1h * 0.35, atr_entry * 0.9)
 
+    est_1h = estructura_mercado(velas_1h[:-1])
+    of_1h, dem_1h = zonas_od_msnr(velas_1h[:-1], "1H", lookback=1000)
+
+    alertas = []
+
+    # 1) ENTRADA NORMAL (10min sobre zona 1H)
+    margen_1h = max(atr_1h * 0.35, atr_entry * 0.9)
     if est_1h != "BAJISTA" and v["close"] > v["open"] and mecha_inf > cuerpo:
-        zona = buscar_zona(v["low"], v["high"], dem_1h, margen)
+        zona = buscar_zona(v["low"], v["high"], dem_1h, margen_1h, {"1H": 0})
         if zona:
             sl = min(v["low"], zona["low"]) - atr_entry * ATR_MULT
             riesgo = entrada - sl
             if riesgo > 0:
-                tp = entrada + riesgo * RR_RATIO
-                return {
+                alertas.append({
+                    "tier": "NORMAL",
                     "direction": "COMPRA",
+                    "label": "COMPRA",
                     "zone": f"1H {zona['kind']} ({zona['low']:.2f}-{zona['high']:.2f})",
                     "entry": round(entrada, 2),
                     "sl": round(sl, 2),
-                    "tp": round(tp, 2),
-                    "rr": RR_RATIO,
+                    "tp": round(entrada + riesgo * RR_RATIO, 2),
                     "atr": round(atr_entry, 2),
                     "context": f"1H:{est_1h}",
                     "candle_time": v["datetime"],
-                    "entry_id": f"COMPRA|{INTERVAL_ENTRY}|{v['datetime']}|{round(zona['low'], 1)}",
-                }
-
+                    "entry_id": f"NORMAL|COMPRA|{INTERVAL_ENTRY}|{v['datetime']}|{round(zona['low'], 1)}",
+                })
     if est_1h != "ALCISTA" and v["close"] < v["open"] and mecha_sup > cuerpo:
-        zona = buscar_zona(v["low"], v["high"], of_1h, margen)
+        zona = buscar_zona(v["low"], v["high"], of_1h, margen_1h, {"1H": 0})
         if zona:
             sl = max(v["high"], zona["high"]) + atr_entry * ATR_MULT
             riesgo = sl - entrada
             if riesgo > 0:
-                tp = entrada - riesgo * RR_RATIO
-                return {
+                alertas.append({
+                    "tier": "NORMAL",
                     "direction": "VENTA",
+                    "label": "VENTA",
                     "zone": f"1H {zona['kind']} ({zona['low']:.2f}-{zona['high']:.2f})",
                     "entry": round(entrada, 2),
                     "sl": round(sl, 2),
-                    "tp": round(tp, 2),
-                    "rr": RR_RATIO,
+                    "tp": round(entrada - riesgo * RR_RATIO, 2),
                     "atr": round(atr_entry, 2),
                     "context": f"1H:{est_1h}",
                     "candle_time": v["datetime"],
-                    "entry_id": f"VENTA|{INTERVAL_ENTRY}|{v['datetime']}|{round(zona['high'], 1)}",
-                }
+                    "entry_id": f"NORMAL|VENTA|{INTERVAL_ENTRY}|{v['datetime']}|{round(zona['high'], 1)}",
+                })
 
-    return None
+    # 2) ENTRADA FUERTE (10min sobre zonas clave de 4H o 1D)
+    of_4h, dem_4h = zonas_od_msnr(velas_4h[:-1], "4H", lookback=600) if len(velas_4h) >= 30 else ([], [])
+    of_1d, dem_1d = zonas_od_msnr(velas_1d[:-1], "1D", lookback=400) if len(velas_1d) >= 30 else ([], [])
+    est_4h = estructura_mercado(velas_4h[:-1]) if len(velas_4h) >= 30 else "RANGO"
+    est_1d = estructura_mercado(velas_1d[:-1]) if len(velas_1d) >= 30 else "RANGO"
+
+    atr_4h = calcular_atr(velas_4h[:-1], 14) if len(velas_4h) >= 20 else atr_1h
+    margen_htf = max(atr_4h * 0.35, atr_entry * 1.1)
+    prioridad_htf = {"1D": 0, "4H": 1}
+
+    zonas_dem_htf = dem_1d + dem_4h
+    zonas_of_htf = of_1d + of_4h
+
+    if est_1d != "BAJISTA" and v["close"] > v["open"] and mecha_inf > cuerpo:
+        zona = buscar_zona(v["low"], v["high"], zonas_dem_htf, margen_htf, prioridad_htf)
+        if zona:
+            sl = min(v["low"], zona["low"]) - atr_entry * (ATR_MULT + 0.25)
+            riesgo = entrada - sl
+            if riesgo > 0:
+                alertas.append({
+                    "tier": "FUERTE",
+                    "direction": "COMPRA",
+                    "label": "COMPRA FUERTE",
+                    "zone": f"{zona['tf']} {zona['kind']} ({zona['low']:.2f}-{zona['high']:.2f})",
+                    "entry": round(entrada, 2),
+                    "sl": round(sl, 2),
+                    "tp": round(entrada + riesgo * RR_RATIO, 2),
+                    "atr": round(atr_entry, 2),
+                    "context": f"1D:{est_1d} | 4H:{est_4h} | 1H:{est_1h}",
+                    "candle_time": v["datetime"],
+                    "entry_id": f"FUERTE|COMPRA|{zona['tf']}|{v['datetime']}|{round(zona['low'], 1)}",
+                })
+    if est_1d != "ALCISTA" and v["close"] < v["open"] and mecha_sup > cuerpo:
+        zona = buscar_zona(v["low"], v["high"], zonas_of_htf, margen_htf, prioridad_htf)
+        if zona:
+            sl = max(v["high"], zona["high"]) + atr_entry * (ATR_MULT + 0.25)
+            riesgo = sl - entrada
+            if riesgo > 0:
+                alertas.append({
+                    "tier": "FUERTE",
+                    "direction": "VENTA",
+                    "label": "VENTA FUERTE",
+                    "zone": f"{zona['tf']} {zona['kind']} ({zona['low']:.2f}-{zona['high']:.2f})",
+                    "entry": round(entrada, 2),
+                    "sl": round(sl, 2),
+                    "tp": round(entrada - riesgo * RR_RATIO, 2),
+                    "atr": round(atr_entry, 2),
+                    "context": f"1D:{est_1d} | 4H:{est_4h} | 1H:{est_1h}",
+                    "candle_time": v["datetime"],
+                    "entry_id": f"FUERTE|VENTA|{zona['tf']}|{v['datetime']}|{round(zona['high'], 1)}",
+                })
+
+    return alertas
+
+
+def formatear_mensaje(alerta: dict, now_quito: datetime) -> str:
+    if alerta["tier"] == "FUERTE":
+        return (
+            f"🔥⚡ ALERTA MAYOR — {alerta['label']} ({INTERVAL_ENTRY})\n"
+            f"Zona clave: {alerta['zone']}\n"
+            f"Entrada: {alerta['entry']:.2f}\n"
+            f"SL: {alerta['sl']:.2f}\n"
+            f"TP: {alerta['tp']:.2f} (R:R 1:{RR_RATIO:.1f})\n"
+            f"Contexto: {alerta['context']}\n"
+            f"ATR({INTERVAL_ENTRY}): {alerta['atr']:.2f}\n"
+            f"Hora Quito (UTC-5): {now_quito.strftime('%Y-%m-%d %H:%M')}"
+        )
+    return (
+        f"🚨 XAUUSD — {alerta['label']} ({INTERVAL_ENTRY})\n"
+        f"Zona: {alerta['zone']}\n"
+        f"Entrada: {alerta['entry']:.2f}\n"
+        f"SL: {alerta['sl']:.2f}\n"
+        f"TP: {alerta['tp']:.2f} (R:R 1:{RR_RATIO:.1f})\n"
+        f"Contexto: {alerta['context']}\n"
+        f"ATR({INTERVAL_ENTRY}): {alerta['atr']:.2f}\n"
+        f"Hora Quito (UTC-5): {now_quito.strftime('%Y-%m-%d %H:%M')}"
+    )
 
 
 def enviar_telegram(mensaje: str) -> None:
@@ -246,48 +338,52 @@ def main() -> None:
         print("Mercado cerrado (horario UTC-5). Sin envío.")
         return
 
-    velas_1h = obtener_velas(INTERVAL_HTF, OUTPUTSIZE_HTF)
-    time.sleep(10)
     velas_entry = obtener_velas(INTERVAL_ENTRY, OUTPUTSIZE_ENTRY)
+    time.sleep(10)
+    velas_1h = obtener_velas("1h", OUTPUTSIZE_1H)
+    time.sleep(10)
+    velas_4h = obtener_velas("4h", OUTPUTSIZE_4H)
+    time.sleep(10)
+    velas_1d = obtener_velas("1day", OUTPUTSIZE_1D)
 
-    print(f"Velas cargadas -> 1H:{len(velas_1h)} {INTERVAL_ENTRY}:{len(velas_entry)}")
+    print(
+        f"Velas cargadas -> {INTERVAL_ENTRY}:{len(velas_entry)} "
+        f"1H:{len(velas_1h)} 4H:{len(velas_4h)} 1D:{len(velas_1d)}"
+    )
 
-    senal = evaluar_senal(velas_1h, velas_entry)
-    if not senal:
-        print(f"Sin setup válido en {INTERVAL_ENTRY}. Última vela: {velas_entry[-2]['datetime']}")
+    alertas = evaluar_alertas(velas_1d, velas_4h, velas_1h, velas_entry)
+    if not alertas:
+        print(f"Sin setups válidos. Última vela {INTERVAL_ENTRY}: {velas_entry[-2]['datetime']}")
         return
 
     estado = cargar_estado()
-    if estado.get("entry_id") == senal["entry_id"]:
-        print(f"Entrada duplicada omitida: {senal['entry_id']}")
-        return
+    enviadas = 0
 
-    msg = (
-        f"🚨 XAUUSD — {senal['direction']} ({INTERVAL_ENTRY})\n"
-        f"Entrada: {senal['entry']:.2f}\n"
-        f"SL: {senal['sl']:.2f}\n"
-        f"TP: {senal['tp']:.2f} (R:R 1:{senal['rr']:.1f})\n"
-        f"Zona: {senal['zone']}\n"
-        f"Contexto: {senal['context']}\n"
-        f"ATR({INTERVAL_ENTRY}): {senal['atr']:.2f}\n"
-        f"Hora Quito (UTC-5): {now_quito.strftime('%Y-%m-%d %H:%M')}"
-    )
-    enviar_telegram(msg)
+    for alerta in alertas:
+        clave_estado = "strong_entry_id" if alerta["tier"] == "FUERTE" else "normal_entry_id"
+        if estado.get(clave_estado) == alerta["entry_id"]:
+            print(f"Duplicada omitida ({alerta['tier']}): {alerta['entry_id']}")
+            continue
 
-    guardar_estado({
-        "symbol": SYMBOL,
-        "timeframe": f"{INTERVAL_ENTRY}_con_1h",
-        "direction": senal["direction"],
-        "entry": senal["entry"],
-        "sl": senal["sl"],
-        "tp": senal["tp"],
-        "zone": senal["zone"],
-        "context": senal["context"],
-        "candle_time": senal["candle_time"],
-        "entry_id": senal["entry_id"],
-        "last_sent_quito": now_quito.isoformat(),
-    })
-    print(f"Alerta enviada:\n{msg}")
+        msg = formatear_mensaje(alerta, now_quito)
+        enviar_telegram(msg)
+        estado[clave_estado] = alerta["entry_id"]
+        estado[f"last_{alerta['tier'].lower()}"] = {
+            "label": alerta["label"],
+            "zone": alerta["zone"],
+            "entry": alerta["entry"],
+            "sl": alerta["sl"],
+            "tp": alerta["tp"],
+            "candle_time": alerta["candle_time"],
+            "sent_quito": now_quito.isoformat(),
+        }
+        enviadas += 1
+        print(f"Enviada ({alerta['tier']}): {alerta['label']} {alerta['candle_time']}")
+
+    if enviadas > 0:
+        estado["symbol"] = SYMBOL
+        estado["last_sent_quito"] = now_quito.isoformat()
+        guardar_estado(estado)
 
 
 if __name__ == "__main__":
