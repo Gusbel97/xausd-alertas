@@ -12,7 +12,7 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 STATE_FILE = "signal.json"
 SYMBOL = "XAU/USD"
 
-# Entrada en 10min (sin 5min) con análisis HTF en 1H, 4H y 1D
+# Entrada en 10min con análisis HTF en 1H, 4H y 1D
 INTERVAL_ENTRY = "10min"
 OUTPUTSIZE_ENTRY = 2500
 OUTPUTSIZE_1H = 2500
@@ -22,6 +22,10 @@ OUTPUTSIZE_1D = 800
 RR_RATIO = 2.0
 ATR_MULT = 1.5
 TZ_QUITO = timezone(timedelta(hours=-5))
+
+# Ventana horaria permitida (hora Quito UTC-5): 06:00 a 12:00
+HORA_INICIO_QUITO = 6.0   # 06:00
+HORA_FIN_QUITO = 12.0     # 12:00 (exclusivo: hasta 11:59)
 
 
 def mercado_abierto_quito(now_quito: datetime) -> bool:
@@ -34,6 +38,11 @@ def mercado_abierto_quito(now_quito: datetime) -> bool:
     if wd == 4:
         return hora < 17.0
     return True
+
+
+def dentro_de_ventana_quito(now_quito: datetime) -> bool:
+    hora = now_quito.hour + now_quito.minute / 60.0
+    return HORA_INICIO_QUITO <= hora < HORA_FIN_QUITO
 
 
 def obtener_velas(interval: str, outputsize: int, retries: int = 3) -> list[dict]:
@@ -336,6 +345,13 @@ def main() -> None:
     now_quito = datetime.now(TZ_QUITO)
     if not mercado_abierto_quito(now_quito):
         print("Mercado cerrado (horario UTC-5). Sin envío.")
+        return
+
+    if not dentro_de_ventana_quito(now_quito):
+        print(
+            f"Fuera de ventana horaria (06:00-12:00 Quito). "
+            f"Hora actual: {now_quito.strftime('%H:%M')}. Sin envío."
+        )
         return
 
     velas_entry = obtener_velas(INTERVAL_ENTRY, OUTPUTSIZE_ENTRY)
