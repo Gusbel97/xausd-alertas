@@ -236,5 +236,5 @@ def evaluar_alertas(
     est_4h = estructura_mercado(velas_4h[:-1]) if len(velas_4h) >= 30 else "RANGO"
     est_1d = estructura_mercado(velas_1d[:-1]) if len(velas_1d) >= 30 else "RANGO"
 
-    of_1h, dem_1h = zonas_od_msnr(velas_1h[:-1], "1H", lookback=1000)
-    of_4h, dem_4h = zonas_od_msnr(velas_4h[:-1], "4H", lookback=
+    of_4h, dem_4h = zonas_od_msnr(velas_4h[:-1], "4H", lookback=600) if len(velas_4h) >= 30 else ([], [])
+    of_1d, dem_1d = zonas_od_msnr(velas_1d[:-1], "1D", lookback=400) if len(velas_1d) >= 30 else ([], [])
