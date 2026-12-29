@@ -2,7 +2,7 @@ name: Bot XAUUSD
 
 on:
   schedule:
-    - cron: "*/15 11-16 * * 1-5"
+    - cron: "*/10 11-16 * * 1-5"
   workflow_dispatch:
 
 permissions:
